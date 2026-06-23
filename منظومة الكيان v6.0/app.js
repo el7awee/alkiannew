@@ -88,7 +88,11 @@ function initApp() {
 function bindUIEvents() {
     // التنقل
     document.getElementById("nav-dashboard")?.addEventListener("click", () => { switchView("view-dashboard"); refreshDashboard(); });
-    document.getElementById("nav-trips")?.addEventListener("click", () => { switchView("view-trips"); loadTripsData(); loadDropdowns(); });
+    document.getElementById("nav-trips")?.addEventListener("click", async () => {
+        switchView("view-trips");
+        await loadDropdowns();
+        loadTripsData();
+    });
     document.getElementById("nav-expenses")?.addEventListener("click", () => { switchView("view-expenses"); loadDropdowns(); });
     document.getElementById("nav-fuel")?.addEventListener("click", () => { switchView("view-fuel"); loadFuelData(); });
     document.getElementById("nav-vehicles")?.addEventListener("click", () => { switchView("view-vehicles"); loadVehiclesData(); });
@@ -232,7 +236,7 @@ async function callBackend(action, parameters = {}) {
     }
 
     // إضافة Idempotency Key
-    const isWriteAction = ["createTrip", "updateTripStatus", "addExpense", "createUser", "toggleUserStatus", "updateUserRole", "deleteUser", "resetUserPassword", "createVehicle", "updateVehicle", "deleteVehicle", "createDriver", "updateDriverData", "deleteDriver", "createClient", "updateClient", "deleteClient", "addFuelBalance", "updateFuelPrice", "markNotificationRead", "addBalance", "transferBalance"].includes(action);
+    const isWriteAction = ["createTrip", "updateTrip", "updateTripStatus", "addExpense", "createUser", "toggleUserStatus", "updateUserRole", "deleteUser", "resetUserPassword", "createVehicle", "updateVehicle", "deleteVehicle", "createDriver", "updateDriverData", "deleteDriver", "createClient", "updateClient", "deleteClient", "addFuelBalance", "updateFuelPrice", "markNotificationRead", "markAllNotificationsRead", "deleteNotification", "addBalance", "transferBalance"].includes(action);
     if (isWriteAction) {
         const timestamp = Date.now();
         const randomHex = Math.floor(Math.random() * 0xffffff).toString(16);
@@ -325,11 +329,12 @@ async function handleLoginSubmit(e) {
 // ─── 5️⃣-ب: لوحة التحكم ───
 async function refreshDashboard() {
     try {
-        const [tripsRes, fuelRes, balanceRes, notifRes] = await Promise.all([
+        const [tripsRes, fuelRes, balanceRes, notifRes, expensesRes] = await Promise.all([
             callBackend("getTrips", { Limit: 20 }),
             callBackend("getFuelBalance"),
             callBackend("getMyBalance"),
-            callBackend("getNotifications")
+            callBackend("getNotifications"),
+            callBackend("getMonthlyExpenses")
         ]);
 
         if (tripsRes?.data) {
@@ -337,6 +342,7 @@ async function refreshDashboard() {
             document.getElementById("stat-active-trips").innerText = trips.filter(t => ["IN_PROGRESS", "OPEN"].includes(t[7])).length;
             document.getElementById("stat-pending-settlements").innerText = trips.filter(t => t[7] === "PENDING_SETTLEMENT").length;
             state.cache.trips = trips;
+            state.activeTrips = trips;
         }
 
         if (fuelRes?.data) {
@@ -368,6 +374,11 @@ async function refreshDashboard() {
             }
         }
 
+        if (expensesRes?.data) {
+            const monthlyTotal = expensesRes.data.total || 0;
+            document.getElementById("stat-total-expenses").innerText = monthlyTotal.toFixed(2) + " ج.م";
+        }
+
         await loadFuelTransactions();
 
     } catch (err) {
@@ -388,22 +399,21 @@ async function loadDropdowns(forceRefresh = false) {
         ]);
 
         if (clientsRes?.data) {
-            const selects = ["trip-customer-id", "expense-driver-id"];
-            selects.forEach(id => {
-                const select = document.getElementById(id);
-                if (select) {
-                    select.innerHTML = '<option value="">-- اختر --</option>';
-                    clientsRes.data.forEach(client => {
-                        const opt = document.createElement("option");
-                        opt.value = client.client_id;
-                        opt.textContent = client.client_name;
-                        select.appendChild(opt);
-                    });
-                }
-            });
+            const clientSelect = document.getElementById("trip-customer-id");
+            if (clientSelect) {
+                clientSelect.innerHTML = '<option value="">-- اختر العميل --</option>';
+                clientsRes.data.forEach(client => {
+                    const opt = document.createElement("option");
+                    opt.value = client.client_id;
+                    opt.textContent = client.client_name;
+                    clientSelect.appendChild(opt);
+                });
+            }
+            state.cache.clients = clientsRes.data;
         }
 
         if (driversRes?.data) {
+            state.cache.drivers = driversRes.data;
             const select = document.getElementById("trip-driver-id");
             if (select) {
                 select.innerHTML = '<option value="">-- اختر --</option>';
@@ -427,6 +437,7 @@ async function loadDropdowns(forceRefresh = false) {
         }
 
         if (vehiclesRes?.data) {
+            state.cache.vehicles = vehiclesRes.data;
             const selects = ["trip-vehicle-id", "expense-vehicle-id"];
             selects.forEach(id => {
                 const select = document.getElementById(id);
@@ -472,6 +483,7 @@ async function loadTripsData(forceRefresh = false) {
     try {
         const response = await callBackend("getTrips", { Limit: 50 });
         state.cache.trips = response.data || [];
+        state.activeTrips = state.cache.trips;
         renderTripsTable(state.cache.trips);
     } catch (err) {
         tbody.innerHTML = `<tr><td colspan="7" class="p-8 text-center text-rose-500">فشل جلب البيانات</td></tr>`;
@@ -516,8 +528,8 @@ function renderTripsTable(trips) {
         row.className = "table-row hover:bg-hover transition";
         row.innerHTML = `
             <td class="p-4 font-mono text-xs text-muted">${tripId}</td>
-            <td class="p-4 font-medium">${trip[3] || 'بدون'}</td>
-            <td class="p-4 text-xs">${trip[4] || 'بدون'}</td>
+            <td class="p-4 font-medium">${lookupDriverName(trip[3])}</td>
+            <td class="p-4 text-xs">${lookupVehicleLabel(trip[4])}</td>
             <td class="p-4 font-mono text-xs text-amber-400">${parseFloat(trip[14] || 0).toFixed(1)} لتر</td>
             <td class="p-4"><span class="px-2.5 py-1 rounded-full text-xs font-semibold ${badgeClass}">${status}</span></td>
             <td class="p-4 text-center">${actionButtons}</td>
@@ -530,7 +542,7 @@ function renderTripsTable(trips) {
 }
 
 window.editTrip = async function(tripId) {
-    const trip = state.activeTrips.find(t => t[0] === tripId);
+    const trip = (state.cache.trips || []).find(t => t[0] === tripId);
     if (!trip) {
         Swal.fire({ icon: 'error', title: 'غير موجود', text: 'الرحلة غير موجودة' });
         return;
@@ -918,7 +930,7 @@ async function handleAddVehicle() {
 }
 
 window.editVehicle = async function(vehicleId) {
-    const vehicle = state.vehicles.find(v => v.vehicle_id === vehicleId);
+    const vehicle = (state.cache.vehicles || []).find(v => v.vehicle_id === vehicleId);
     if (!vehicle) return;
 
     const { value: formValues } = await Swal.fire({
@@ -1081,7 +1093,7 @@ async function handleAddDriver() {
 }
 
 window.editDriver = async function(driverId) {
-    const driver = state.drivers.find(d => d.driver_id === driverId);
+    const driver = (state.cache.drivers || []).find(d => d.driver_id === driverId);
     if (!driver) return;
 
     const { value: formValues } = await Swal.fire({
@@ -1240,7 +1252,7 @@ async function handleAddClient() {
 }
 
 window.editClient = async function(clientId) {
-    const client = state.clients.find(c => c.client_id === clientId);
+    const client = (state.cache.clients || []).find(c => c.client_id === clientId);
     if (!client) return;
 
     const { value: formValues } = await Swal.fire({
@@ -1305,7 +1317,14 @@ async function loadBalanceData(forceRefresh = false) {
     const tbody = document.getElementById("table-balance-body");
     if (!tbody) return;
 
-    if (!forceRefresh && state.cache.balanceTransactions) {
+    const filterUserId = document.getElementById("balance-filter-user")?.value || "";
+    const canFilterUsers = ["Admin", "Manager", "Accountant"].includes(state.user.role);
+
+    if (canFilterUsers) {
+        await populateBalanceUserFilter();
+    }
+
+    if (!forceRefresh && state.cache.balanceTransactions && !filterUserId) {
         renderBalanceTable(state.cache.balanceTransactions);
         return;
     }
@@ -1313,9 +1332,29 @@ async function loadBalanceData(forceRefresh = false) {
     tbody.innerHTML = `<tr><td colspan="6" class="p-8 text-center text-muted"><i class="fa-solid fa-spinner fa-spin ml-2"></i>جاري التحميل...</td></tr>`;
 
     try {
+        if (filterUserId && canFilterUsers) {
+            const [userBalanceRes, allTransRes] = await Promise.all([
+                callBackend("getUserBalance", { Target_User_ID: filterUserId }),
+                callBackend("getAllTransactions", { Limit: 100 })
+            ]);
+
+            if (userBalanceRes?.data) {
+                document.getElementById("balance-my-balance").innerText = (userBalanceRes.data.current_balance || 0).toFixed(2) + " ج.م";
+            }
+
+            if (allTransRes?.data) {
+                const filtered = allTransRes.data.filter(t => t.user_id === filterUserId);
+                state.cache.balanceTransactions = filtered;
+                renderBalanceTable(filtered);
+            }
+            return;
+        }
+
         const [myBalanceRes, allTransRes] = await Promise.all([
             callBackend("getMyBalance"),
-            callBackend("getMyTransactions", { Limit: 50 })
+            canFilterUsers
+                ? callBackend("getAllTransactions", { Limit: 50 })
+                : callBackend("getMyTransactions", { Limit: 50 })
         ]);
 
         if (myBalanceRes?.data) {
@@ -1329,6 +1368,27 @@ async function loadBalanceData(forceRefresh = false) {
     } catch (err) {
         tbody.innerHTML = `<tr><td colspan="6" class="p-8 text-center text-rose-500">فشل جلب البيانات</td></tr>`;
         console.error("loadBalanceData Error:", err);
+    }
+}
+
+async function populateBalanceUserFilter() {
+    const select = document.getElementById("balance-filter-user");
+    if (!select || select.dataset.loaded === "true") return;
+
+    try {
+        const response = await callBackend("getUsers");
+        if (response?.data) {
+            select.innerHTML = '<option value="">كل المستخدمين</option>';
+            response.data.forEach(user => {
+                const opt = document.createElement("option");
+                opt.value = user.user_id;
+                opt.textContent = user.full_name + " (" + user.username + ")";
+                select.appendChild(opt);
+            });
+            select.dataset.loaded = "true";
+        }
+    } catch (err) {
+        console.error("populateBalanceUserFilter Error:", err);
     }
 }
 
@@ -1719,7 +1779,7 @@ window.resetUserPassword = async function(userId) {
                 Target_User_ID: userId,
                 New_Password: newPassword
             });
-            Swal.fire({ icon: 'success', title: 'تم إعادة التعيين', text: `كلمة المرور الجديدة: ${newPassword}`, timer: 3000, showConfirmButton: false });
+            Swal.fire({ icon: 'success', title: 'تم إعادة التعيين', text: 'تم تحديث كلمة المرور بنجاح.', timer: 3000, showConfirmButton: false });
         } catch (err) {
             handleStandardError(err);
         }
@@ -1820,6 +1880,18 @@ window.deleteUser = async function(userId) {
 };
 
 // ─── 6️⃣ الدوال المساعدة ───
+function lookupDriverName(driverId) {
+    if (!driverId) return "بدون";
+    const driver = (state.cache.drivers || []).find(d => d.driver_id === driverId);
+    return driver ? driver.full_name : driverId;
+}
+
+function lookupVehicleLabel(vehicleId) {
+    if (!vehicleId) return "بدون";
+    const vehicle = (state.cache.vehicles || []).find(v => v.vehicle_id === vehicleId);
+    return vehicle ? `${vehicle.plate_number} (${vehicle.model})` : vehicleId;
+}
+
 function setButtonLoading(buttonElement, isLoading, textContent) {
     if (!buttonElement) return;
     if (isLoading) {
